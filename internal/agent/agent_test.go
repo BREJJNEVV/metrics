@@ -226,9 +226,9 @@ func TestIsRetriable(t *testing.T) {
 	}{
 		{name: "nil", err: nil},
 		{name: "generic", err: errors.New("some error")},
-		{name: "conn refused", err: syscall.ECONNREFUSED},
-		{name: "conn reset", err: syscall.ECONNRESET},
-		{name: "wrapped conn refused", err: fmt.Errorf("dial: %w", syscall.ECONNREFUSED)},
+		{name: "conn refused", err: syscall.ECONNREFUSED, want: true},
+		{name: "conn reset", err: syscall.ECONNRESET, want: true},
+		{name: "wrapped conn refused", err: fmt.Errorf("dial: %w", syscall.ECONNREFUSED), want: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

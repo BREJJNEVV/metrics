@@ -13,6 +13,12 @@ import (
 	"go.uber.org/zap"
 )
 
+var (
+	buildVersion string
+	buildDate    string
+	buildCommit  string
+)
+
 type flags struct {
 	Address        string `env:"ADDRESS"`
 	Key            string `env:"KEY"`
@@ -22,6 +28,7 @@ type flags struct {
 }
 
 func main() {
+
 	logger, err := zap.NewDevelopment()
 	if err != nil {
 		log.Fatal(err)
@@ -82,6 +89,8 @@ func main() {
 		}
 	}()
 
+	printBuildInfo()
+
 	<-ctx.Done()
 }
 
@@ -116,4 +125,24 @@ func setFlags() (flags, error) {
 	}
 
 	return fl, nil
+}
+
+func printBuildInfo() {
+	if buildVersion != "" {
+		fmt.Printf("Build version: %s\n", buildVersion)
+	} else {
+		fmt.Println("Build version: N/A")
+	}
+
+	if buildDate != "" {
+		fmt.Printf("Build date: %s\n", buildDate)
+	} else {
+		fmt.Println("Build date: N/A")
+	}
+
+	if buildCommit != "" {
+		fmt.Printf("Build commit: %s\n", buildCommit)
+	} else {
+		fmt.Println("Build commit: N/A")
+	}
 }

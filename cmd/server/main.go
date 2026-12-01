@@ -27,6 +27,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+var (
+	buildVersion string
+	buildDate    string
+	buildCommit  string
+)
+
 func main() {
 	var repo handler.Repository
 	var pinger handler.Pinger
@@ -143,6 +149,7 @@ func main() {
 	}
 
 	logger.Info("Server started", zap.String("address", fl.Address))
+	printBuildInfo()
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			logger.Error("server error", zap.Error(err))
@@ -238,4 +245,24 @@ func setFlagsEnv() (flags, error) {
 		fl.auditURL = *auditURL
 	}
 	return fl, nil
+}
+
+func printBuildInfo() {
+	if buildVersion != "" {
+		fmt.Printf("Build version: %s\n", buildVersion)
+	} else {
+		fmt.Println("Build version: N/A")
+	}
+
+	if buildDate != "" {
+		fmt.Printf("Build date: %s\n", buildDate)
+	} else {
+		fmt.Println("Build date: N/A")
+	}
+
+	if buildCommit != "" {
+		fmt.Printf("Build commit: %s\n", buildCommit)
+	} else {
+		fmt.Println("Build commit: N/A")
+	}
 }

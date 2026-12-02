@@ -2,7 +2,7 @@ package main
 
 import (
 	"go/ast"
-	"path/filepath"
+	"go/types"
 
 	"github.com/gostaticanalysis/nilerr"
 	"github.com/nishanths/predeclared/passes/predeclared"
@@ -37,6 +37,12 @@ import (
 	"honnef.co/go/tools/staticcheck"
 	"honnef.co/go/tools/stylecheck"
 )
+
+var OsExitAnalyzer = &analysis.Analyzer{
+	Name: "osExit",
+	Doc:  "check for call os.Exit() in main",
+	Run:  run,
+}
 
 func main() {
 	var analyzers []*analysis.Analyzer
@@ -83,27 +89,28 @@ func main() {
 		nilerr.Analyzer,
 		predeclared.Analyzer,
 	)
-
-	var osExitAnalyzer = &analysis.Analyzer{
-		Name: "osExit",
-		Doc:  "check for call os.Exit() in main",
-		Run:  run,
-	}
-
-	analyzers = append(analyzers, osExitAnalyzer)
+	analyzers = append(analyzers, OsExitAnalyzer)
 	multichecker.Main(analyzers...)
 }
 
 func run(pass *analysis.Pass) (interface{}, error) {
 	for _, f := range pass.Files {
-		filename := pass.Fset.File(f.Pos()).Name()
-		if filepath.Base(filename) != "main.go" {
-			continue
-		}
 		if pass.Pkg.Name() != "main" {
 			continue
 		}
-		ast.Inspect(f, func(n ast.Node) bool {
+		var mainFunc *ast.FuncDecl
+		for _, decl := range f.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "main" {
+				mainFunc = fn
+				break
+			}
+		}
+
+		if mainFunc == nil || mainFunc.Body == nil {
+			continue
+		}
+
+		ast.Inspect(mainFunc.Body, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
 			if !ok {
 				return true
@@ -115,7 +122,20 @@ func run(pass *analysis.Pass) (interface{}, error) {
 			}
 
 			pkg, ok := sel.X.(*ast.Ident)
-			if !ok || pkg.Name != "os" {
+			if !ok {
+				return true
+			}
+
+			obj, ok := pass.TypesInfo.Uses[pkg]
+			if !ok {
+				return true
+			}
+
+			pkgName, ok := obj.(*types.PkgName)
+			if !ok {
+				return true
+			}
+			if pkgName.Imported().Path() != "os" {
 				return true
 			}
 

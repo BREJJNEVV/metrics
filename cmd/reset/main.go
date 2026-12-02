@@ -74,11 +74,12 @@ func main() {
 		}
 
 		pkgName := f.Name.Name
+		dirName := filepath.Dir(path)
 
-		pkg, ok := packages[pkgName]
+		pkg, ok := packages[dirName]
 		if !ok {
-			pkg = &Package{Name: pkgName, Dir: filepath.Dir(path)}
-			packages[pkgName] = pkg
+			pkg = &Package{Name: pkgName, Dir: dirName}
+			packages[dirName] = pkg
 		}
 
 		structs := findResetStructs(f)
@@ -158,11 +159,13 @@ func findResetStructs(file *ast.File) []Struct {
 				if len(field.Names) == 0 {
 					continue
 				}
+				for _, n := range field.Names {
+					s.Fields = append(s.Fields, Field{
+						Name: n.Name,
+						Type: typeToString(field.Type),
+					})
+				}
 
-				s.Fields = append(s.Fields, Field{
-					Name: field.Names[0].Name,
-					Type: typeToString(field.Type),
-				})
 			}
 			result = append(result, s)
 		}
@@ -196,9 +199,10 @@ func typeToString(expr ast.Expr) string {
 
 	case *ast.MapType:
 		return "map[" + typeToString(t.Key) + "]" + typeToString(t.Value)
-
+	case *ast.SelectorExpr:
+		return typeToString(t.X) + "." + t.Sel.Name
 	default:
-		return ""
+		return "unknown"
 	}
 }
 
@@ -263,6 +267,7 @@ func resetValue(f Field) string {
 		return fmt.Sprintf("\tr.%s = false\n", f.Name)
 
 	default:
+		fmt.Fprintf(os.Stderr, "Warning: cannot auto-reset field '%s' of type '%s'. Generated TODO.\n", f.Name, f.Type)
 		return fmt.Sprintf("\t// TODO: unsupported field %s %s\n", f.Name, f.Type)
 	}
 }

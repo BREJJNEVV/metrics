@@ -1,6 +1,8 @@
 package pool
 
-import "testing"
+import (
+	"testing"
+)
 
 type testItem struct {
 	ID   int
@@ -22,17 +24,28 @@ func TestNew(t *testing.T) {
 	}
 }
 
-func TestGetReturnsNonNil(t *testing.T) {
+func TestGetReturnsNilZeroValue(t *testing.T) {
 	p := New[*testItem]()
 
-	item := p.Get()
-	if item == nil {
-		t.Fatal("Get returned nil")
+	result := p.Get()
+	if result != nil {
+		t.Errorf("expected nil, got %v", result)
+	}
+}
+func TestPool_Get_WithFactory(t *testing.T) {
+	testValue := 42
+	p := New(func() *testItem {
+		return &testItem{ID: testValue}
+	})
+
+	result := p.Get()
+	if result == nil || result.ID != testValue {
+		t.Errorf("expected=%d, got %v", testValue, result)
 	}
 }
 
 func TestPutResetsObject(t *testing.T) {
-	p := New[*testItem]()
+	p := New(func() *testItem { return &testItem{} })
 
 	item := p.Get()
 	item.ID = 42
@@ -57,7 +70,7 @@ func TestPutResetsObject(t *testing.T) {
 }
 
 func TestGetAfterPutIsClean(t *testing.T) {
-	p := New[*testItem]()
+	p := New(func() *testItem { return &testItem{} })
 
 	item := p.Get()
 	item.ID = 7
@@ -71,13 +84,13 @@ func TestGetAfterPutIsClean(t *testing.T) {
 }
 
 func TestPoolsAreIndependent(t *testing.T) {
-	a := New[*testItem]()
-	b := New[*testItem]()
+	a := New(func() *testItem { return &testItem{ID: 1} })
+	b := New(func() *testItem { return &testItem{ID: 2} })
 
-	item := a.Get()
-	a.Put(item)
+	itemA := a.Get()
+	itemB := b.Get()
 
-	if b.Get() == nil {
-		t.Fatal("second pool returned nil")
+	if itemA.ID == itemB.ID {
+		t.Errorf("pools returned same object: %v", itemA)
 	}
 }

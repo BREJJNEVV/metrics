@@ -8,15 +8,16 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/BREJJNEVV/metrics/internal/audit"
+	"github.com/BREJJNEVV/metrics/internal/buildinfo"
 	"github.com/BREJJNEVV/metrics/internal/handler"
 	"github.com/BREJJNEVV/metrics/internal/persistence"
 	"github.com/BREJJNEVV/metrics/internal/repository/memory"
 	"github.com/BREJJNEVV/metrics/internal/repository/postgres"
+	"github.com/caarlos0/env/v11"
 	"github.com/go-chi/chi"
 	"github.com/go-chi/chi/middleware"
 	"go.uber.org/zap"
@@ -26,6 +27,23 @@ import (
 	_ "github.com/golang-migrate/migrate/v4/database/postgres"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+var (
+	buildVersion = "N/A"
+	buildDate    = "N/A"
+	buildCommit  = "N/A"
+)
+
+type flags struct {
+	Address       string `env:"ADDRESS"`
+	StoragePath   string `env:"FILE_STORAGE_PATH"`
+	DatabaseDSN   string `env:"DATABASE_DSN"`
+	Key           string `env:"KEY"`
+	AuditFile     string `env:"AUDIT_FILE"`
+	AuditURL      string `env:"AUDIT_URL"`
+	StoreInterval int64  `env:"STORE_INTERVAL"`
+	Restore       bool   `env:"RESTORE"`
+}
 
 func main() {
 	var repo handler.Repository
@@ -44,14 +62,14 @@ func main() {
 	if err != nil {
 		logger.Fatal("fatal error", zap.Error(err))
 	}
-	if fl.dbDSN != "" {
-		db, err = pgxpool.New(ctx, fl.dbDSN)
+	if fl.DatabaseDSN != "" {
+		db, err = pgxpool.New(ctx, fl.DatabaseDSN)
 		if err != nil {
 			logger.Fatal("failed to create pgx pool", zap.Error(err))
 		}
 		defer db.Close()
 
-		psgsNew, err := postgres.New(db, logger, fl.dbDSN)
+		psgsNew, err := postgres.New(db, logger, fl.DatabaseDSN)
 		if err != nil {
 			logger.Fatal("init repository error", zap.Error(err))
 		}
@@ -63,12 +81,12 @@ func main() {
 		if err != nil {
 			logger.Fatal("fatal error", zap.Error(err))
 		}
-		if fl.Interval > 0 {
+		if fl.StoreInterval > 0 {
 			prstsNew := storage
 			repo = prstsNew
 			pinger = prstsNew
 			go func() {
-				ticker := time.NewTicker(time.Duration(fl.Interval) * time.Second)
+				ticker := time.NewTicker(time.Duration(fl.StoreInterval) * time.Second)
 				defer ticker.Stop()
 				for {
 					select {
@@ -94,15 +112,15 @@ func main() {
 	}
 
 	auditor := audit.NewAuditor(ctx, logger)
-	if fl.auditFile != "" {
-		fo, err := audit.NewFileObserver(fl.auditFile)
+	if fl.AuditFile != "" {
+		fo, err := audit.NewFileObserver(fl.AuditFile)
 		if err != nil {
 			logger.Fatal("observer file error", zap.Error(err))
 		}
 		auditor.Subscribe(fo)
 	}
-	if fl.auditURL != "" {
-		auditor.Subscribe(audit.NewURLObserver(fl.auditURL, &http.Client{Timeout: 5 * time.Second}))
+	if fl.AuditURL != "" {
+		auditor.Subscribe(audit.NewURLObserver(fl.AuditURL, &http.Client{Timeout: 5 * time.Second}))
 	}
 	service := handler.NewMetricService(repo, logger, auditor)
 	healthHandler := handler.NewHealthHandler(pinger, logger)
@@ -111,8 +129,8 @@ func main() {
 	r.Use(handler.WithLogging(logger))
 	r.Use(handler.GzipDecompress)
 	r.Use(handler.GzipCompress)
-	if fl.key != "" {
-		r.Use(handler.HashSign(fl.key))
+	if fl.Key != "" {
+		r.Use(handler.HashSign(fl.Key))
 	}
 
 	r.Get("/", service.ListMetrics)
@@ -124,8 +142,8 @@ func main() {
 	})
 
 	r.Group(func(r chi.Router) {
-		if fl.key != "" {
-			r.Use(handler.HashVerify(fl.key))
+		if fl.Key != "" {
+			r.Use(handler.HashVerify(fl.Key))
 		}
 		r.Post("/update/{type:.*}/{name:.*}/{value:.*}", service.Update)
 		r.Post("/update", service.UpdateJSON)
@@ -143,6 +161,13 @@ func main() {
 	}
 
 	logger.Info("Server started", zap.String("address", fl.Address))
+
+	buildinfo.Print(buildinfo.Info{
+		Version: buildVersion,
+		Date:    buildDate,
+		Commit:  buildCommit,
+	})
+
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			logger.Error("server error", zap.Error(err))
@@ -160,82 +185,22 @@ func main() {
 	logger.Info("Shutdown complete")
 }
 
-type flags struct {
-	Address     string `env:"ADDRESS"`
-	Interval    int64  `env:"STORE_INTERVAL"`
-	StoragePath string `env:"FILE_STORAGE_PATH"`
-	Restore     bool   `env:"RESTORE"`
-	dbDSN       string `env:"DATABASE_DSN"`
-	key         string `env:"KEY"`
-	auditFile   string `env:"AUDIT_FILE"`
-	auditURL    string `env:"AUDIT_URL"`
-}
-
 func setFlagsEnv() (flags, error) {
-	address := flag.String("a", "localhost:8080", "endpoint address")
-	interval := flag.Int64("i", 300, "store interval")
-	storagePath := flag.String("f", "", "storage path")
-	restore := flag.Bool("r", false, "restore data or not")
-	dbDSN := flag.String("d", "", "address db connection")
-	key := flag.String("k", "", "secret key")
-	auditFile := flag.String("audit-file", "", "audit file")
-	auditURL := flag.String("audit-url", "", "audit URL")
+	var fl flags
+
+	flag.StringVar(&fl.Address, "a", "localhost:8080", "endpoint address")
+	flag.Int64Var(&fl.StoreInterval, "i", 300, "store interval")
+	flag.StringVar(&fl.StoragePath, "f", "", "path to file for saving metrics")
+	flag.BoolVar(&fl.Restore, "r", false, "restore previously saved metrics")
+	flag.StringVar(&fl.DatabaseDSN, "d", "", "address db connection")
+	flag.StringVar(&fl.Key, "k", "", "secret key")
+	flag.StringVar(&fl.AuditFile, "audit-file", "", "path to audit log file")
+	flag.StringVar(&fl.AuditURL, "audit-url", "", "URL to send audit logs")
+
 	flag.Parse()
 
-	var fl flags
-	if env := os.Getenv("ADDRESS"); env != "" {
-		fl.Address = env
-	} else {
-		fl.Address = *address
-	}
-	if env := os.Getenv("STORE_INTERVAL"); env != "" {
-		v, err := strconv.ParseInt(env, 10, 64)
-		if err != nil {
-			return flags{}, fmt.Errorf("invalid STORE_INTERVAL: %w", err)
-		}
-		fl.Interval = v
-	} else {
-		fl.Interval = *interval
-	}
-	if env := os.Getenv("FILE_STORAGE_PATH"); env != "" {
-		fl.StoragePath = env
-	} else {
-		fl.StoragePath = *storagePath
-	}
-	if env := os.Getenv("RESTORE"); env != "" {
-		v, err := strconv.ParseBool(env)
-		if err != nil {
-			return flags{}, fmt.Errorf("invalid RESTORE: %w", err)
-		}
-		fl.Restore = v
-	} else {
-		fl.Restore = *restore
-	}
-
-	env := os.Getenv("DATABASE_DSN")
-	if env != "" {
-		fl.dbDSN = env
-	} else if *dbDSN != "" {
-		fl.dbDSN = *dbDSN
-	} else {
-		fl.dbDSN = ""
-	}
-
-	if env := os.Getenv("KEY"); env != "" {
-		fl.key = env
-	} else {
-		fl.key = *key
-	}
-
-	if env := os.Getenv("AUDIT_FILE"); env != "" {
-		fl.auditFile = env
-	} else {
-		fl.auditFile = *auditFile
-	}
-	if env := os.Getenv("AUDIT_URL"); env != "" {
-		fl.auditURL = env
-	} else {
-		fl.auditURL = *auditURL
+	if err := env.Parse(&fl); err != nil {
+		return flags{}, fmt.Errorf("failed to parse environment variables: %w", err)
 	}
 	return fl, nil
 }

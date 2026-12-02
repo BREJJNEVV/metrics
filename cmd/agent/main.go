@@ -9,19 +9,27 @@ import (
 	"time"
 
 	"github.com/BREJJNEVV/metrics/internal/agent"
+	"github.com/BREJJNEVV/metrics/internal/buildinfo"
 	"github.com/caarlos0/env/v11"
 	"go.uber.org/zap"
 )
 
+var (
+	buildVersion = "N/A"
+	buildDate    = "N/A"
+	buildCommit  = "N/A"
+)
+
 type flags struct {
 	Address        string `env:"ADDRESS"`
+	Key            string `env:"KEY"`
 	ReportInterval int    `env:"REPORT_INTERVAL"`
 	PollInterval   int    `env:"POLL_INTERVAL"`
-	Key            string `env:"KEY"`
 	RateLimit      int    `env:"RATE_LIMIT"`
 }
 
 func main() {
+
 	logger, err := zap.NewDevelopment()
 	if err != nil {
 		log.Fatal(err)
@@ -82,38 +90,27 @@ func main() {
 		}
 	}()
 
+	buildinfo.Print(buildinfo.Info{
+		Version: buildVersion,
+		Date:    buildDate,
+		Commit:  buildCommit,
+	})
+
 	<-ctx.Done()
 }
 
 func setFlags() (flags, error) {
-	address := flag.String("a", "localhost:8080", "endpoint address")
-	reportInterval := flag.Int("r", 10, "report interval")
-	pollInterval := flag.Int("p", 2, "poll interval")
-	keySecret := flag.String("k", "", "secret key")
-	rateLimit := flag.Int("l", 1, "rate limit")
+	var fl flags
+
+	flag.StringVar(&fl.Address, "a", "localhost:8080", "endpoint address")
+	flag.IntVar(&fl.ReportInterval, "r", 10, "report interval")
+	flag.IntVar(&fl.PollInterval, "p", 2, "poll interval")
+	flag.StringVar(&fl.Key, "k", "", "secret key")
+	flag.IntVar(&fl.RateLimit, "l", 1, "rate limit")
 	flag.Parse()
 
-	fl := flags{}
-	err := env.Parse(&fl)
-	if err != nil {
-		return fl, err
+	if err := env.Parse(&fl); err != nil {
+		return flags{}, fmt.Errorf("failed to parse environment variables: %w", err)
 	}
-
-	if fl.Address == "" {
-		fl.Address = *address
-	}
-	if fl.ReportInterval == 0 {
-		fl.ReportInterval = *reportInterval
-	}
-	if fl.PollInterval == 0 {
-		fl.PollInterval = *pollInterval
-	}
-	if fl.Key == "" {
-		fl.Key = *keySecret
-	}
-	if fl.RateLimit == 0 {
-		fl.RateLimit = *rateLimit
-	}
-
 	return fl, nil
 }

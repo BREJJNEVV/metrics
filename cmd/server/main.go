@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rsa"
 	"flag"
 	"fmt"
 	"log"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/BREJJNEVV/metrics/internal/audit"
 	"github.com/BREJJNEVV/metrics/internal/buildinfo"
+	"github.com/BREJJNEVV/metrics/internal/crypt"
 	"github.com/BREJJNEVV/metrics/internal/handler"
 	"github.com/BREJJNEVV/metrics/internal/persistence"
 	"github.com/BREJJNEVV/metrics/internal/repository/memory"
@@ -43,6 +45,7 @@ type flags struct {
 	AuditURL      string `env:"AUDIT_URL"`
 	StoreInterval int64  `env:"STORE_INTERVAL"`
 	Restore       bool   `env:"RESTORE"`
+	PrivatKey     string `env:"PRIVATKEY"`
 }
 
 func main() {
@@ -125,13 +128,25 @@ func main() {
 	service := handler.NewMetricService(repo, logger, auditor)
 	healthHandler := handler.NewHealthHandler(pinger, logger)
 
+	var privKey *rsa.PrivateKey
+	if fl.PrivatKey != "" {
+		var err error
+		privKey, err = crypt.LoadPrivateKey(fl.PrivatKey)
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
+
 	r := chi.NewRouter()
 	r.Use(handler.WithLogging(logger))
-	r.Use(handler.GzipDecompress)
-	r.Use(handler.GzipCompress)
 	if fl.Key != "" {
 		r.Use(handler.HashSign(fl.Key))
 	}
+	if privKey != nil {
+		r.Use(handler.Decrypt(privKey))
+	}
+	r.Use(handler.GzipDecompress)
+	r.Use(handler.GzipCompress)
 
 	r.Get("/", service.ListMetrics)
 	r.Get("/ping", healthHandler.Ping)

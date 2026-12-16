@@ -3,12 +3,14 @@ package handler
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/rsa"
 	"io"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/BREJJNEVV/metrics/internal/compress"
+	"github.com/BREJJNEVV/metrics/internal/crypt"
 	"github.com/BREJJNEVV/metrics/internal/sign"
 
 	"github.com/go-chi/chi/middleware"
@@ -114,6 +116,31 @@ func HashSign(key string) func(http.Handler) http.Handler {
 			w.Header().Set("HashSHA256", sign.Sign(body, key))
 			w.WriteHeader(srw.status)
 			_, _ = w.Write(body)
+		})
+	}
+}
+
+// request.Header.Set("Content-Type", "application/octet-stream")
+
+// GzipDecompress оборачивает хендлер, добавляя распаковку тела ответа по алгоритму gzip.
+func Decrypt(priv *rsa.PrivateKey) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.Header.Get("X-Encrypted"), "rsa-oaep+aes-gcm") {
+				ciphertext, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, "read body", http.StatusBadRequest)
+					return
+				}
+				plaintext, err := crypt.Decrypt(ciphertext, priv)
+				if err != nil {
+					http.Error(w, "decrypt failed", http.StatusBadRequest)
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(plaintext))
+				r.ContentLength = int64(len(plaintext))
+			}
+			next.ServeHTTP(w, r)
 		})
 	}
 }

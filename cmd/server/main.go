@@ -3,12 +3,13 @@ package main
 import (
 	"context"
 	"crypto/rsa"
+	"encoding/json"
 	"flag"
-	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -19,7 +20,6 @@ import (
 	"github.com/BREJJNEVV/metrics/internal/persistence"
 	"github.com/BREJJNEVV/metrics/internal/repository/memory"
 	"github.com/BREJJNEVV/metrics/internal/repository/postgres"
-	"github.com/caarlos0/env/v11"
 	"github.com/go-chi/chi"
 	"github.com/go-chi/chi/middleware"
 	"go.uber.org/zap"
@@ -37,15 +37,25 @@ var (
 )
 
 type flags struct {
-	Address       string `env:"ADDRESS"`
-	StoragePath   string `env:"FILE_STORAGE_PATH"`
-	DatabaseDSN   string `env:"DATABASE_DSN"`
-	Key           string `env:"KEY"`
-	AuditFile     string `env:"AUDIT_FILE"`
-	AuditURL      string `env:"AUDIT_URL"`
-	StoreInterval int64  `env:"STORE_INTERVAL"`
-	Restore       bool   `env:"RESTORE"`
-	PrivatKey     string `env:"PRIVATKEY"`
+	Address       string
+	StoragePath   string
+	DatabaseDSN   string
+	Key           string
+	AuditFile     string
+	AuditURL      string
+	StoreInterval int64
+	Restore       bool
+	CryptoKey     string
+	Config        string
+}
+
+type serverFileConfig struct {
+	Address       string `json:"address"`
+	Restore       *bool  `json:"restore"`
+	StoreInterval string `json:"store_interval"`
+	StoreFile     string `json:"store_file"`
+	DatabaseDSN   string `json:"database_dsn"`
+	CryptoKey     string `json:"crypto_key"`
 }
 
 func main() {
@@ -129,9 +139,9 @@ func main() {
 	healthHandler := handler.NewHealthHandler(pinger, logger)
 
 	var privKey *rsa.PrivateKey
-	if fl.PrivatKey != "" {
+	if fl.CryptoKey != "" {
 		var err error
-		privKey, err = crypt.LoadPrivateKey(fl.PrivatKey)
+		privKey, err = crypt.LoadPrivateKey(fl.CryptoKey)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -211,11 +221,85 @@ func setFlagsEnv() (flags, error) {
 	flag.StringVar(&fl.Key, "k", "", "secret key")
 	flag.StringVar(&fl.AuditFile, "audit-file", "", "path to audit log file")
 	flag.StringVar(&fl.AuditURL, "audit-url", "", "URL to send audit logs")
-
+	flag.StringVar(&fl.CryptoKey, "crypto-key", "", "path to private key")
+	flag.StringVar(&fl.Config, "c", "", "config file path")
+	flag.StringVar(&fl.Config, "config", "", "config file path")
 	flag.Parse()
 
-	if err := env.Parse(&fl); err != nil {
-		return flags{}, fmt.Errorf("failed to parse environment variables: %w", err)
+	explicit := make(map[string]bool)
+	flag.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+
+	configPath := fl.Config
+	if configPath == "" {
+		configPath = os.Getenv("CONFIG")
 	}
+	if configPath != "" {
+		if err := applyServerFile(&fl, configPath, explicit); err != nil {
+			return flags{}, err
+		}
+	}
+
+	if v := os.Getenv("ADDRESS"); v != "" && !explicit["a"] {
+		fl.Address = v
+	}
+	if v := os.Getenv("STORE_INTERVAL"); v != "" && !explicit["i"] {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+			fl.StoreInterval = n
+		}
+	}
+	if v := os.Getenv("FILE_STORAGE_PATH"); v != "" && !explicit["f"] {
+		fl.StoragePath = v
+	}
+	if v := os.Getenv("RESTORE"); v != "" && !explicit["r"] {
+		fl.Restore = v == "true"
+	}
+	if v := os.Getenv("DATABASE_DSN"); v != "" && !explicit["d"] {
+		fl.DatabaseDSN = v
+	}
+	if v := os.Getenv("KEY"); v != "" && !explicit["k"] {
+		fl.Key = v
+	}
+	if v := os.Getenv("AUDIT_FILE"); v != "" && !explicit["audit-file"] {
+		fl.AuditFile = v
+	}
+	if v := os.Getenv("AUDIT_URL"); v != "" && !explicit["audit-url"] {
+		fl.AuditURL = v
+	}
+	if v := os.Getenv("CRYPTO_KEY"); v != "" && !explicit["crypto-key"] {
+		fl.CryptoKey = v
+	}
+
 	return fl, nil
+}
+
+func applyServerFile(fl *flags, path string, explicit map[string]bool) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var fc serverFileConfig
+	if err := json.Unmarshal(data, &fc); err != nil {
+		return err
+	}
+	if fc.Address != "" && !explicit["a"] {
+		fl.Address = fc.Address
+	}
+	if fc.Restore != nil && !explicit["r"] {
+		fl.Restore = *fc.Restore
+	}
+	if fc.StoreInterval != "" && !explicit["i"] {
+		if d, err := time.ParseDuration(fc.StoreInterval); err == nil {
+			fl.StoreInterval = int64(d.Seconds())
+		}
+	}
+	if fc.StoreFile != "" && !explicit["f"] {
+		fl.StoragePath = fc.StoreFile
+	}
+	if fc.DatabaseDSN != "" && !explicit["d"] {
+		fl.DatabaseDSN = fc.DatabaseDSN
+	}
+	if fc.CryptoKey != "" && !explicit["crypto-key"] {
+		fl.CryptoKey = fc.CryptoKey
+	}
+	return nil
 }

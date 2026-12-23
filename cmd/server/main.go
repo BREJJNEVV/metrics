@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -62,7 +63,9 @@ func main() {
 	var repo handler.Repository
 	var pinger handler.Pinger
 	var db *pgxpool.Pool
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+
+	ctx, stop := signal.NotifyContext(context.Background(),
+		syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT)
 	defer stop()
 
 	logger, err := zap.NewDevelopment()
@@ -75,6 +78,10 @@ func main() {
 	if err != nil {
 		logger.Fatal("fatal error", zap.Error(err))
 	}
+
+	var saverWG sync.WaitGroup
+	var finalSave func(context.Context) error
+
 	if fl.DatabaseDSN != "" {
 		db, err = pgxpool.New(ctx, fl.DatabaseDSN)
 		if err != nil {
@@ -94,11 +101,19 @@ func main() {
 		if err != nil {
 			logger.Fatal("fatal error", zap.Error(err))
 		}
+
+		finalSave = func(saveCtx context.Context) error {
+			return persistence.SaveMetrics(saveCtx, storage, fl.StoragePath)
+		}
+
 		if fl.StoreInterval > 0 {
 			prstsNew := storage
 			repo = prstsNew
 			pinger = prstsNew
+
+			saverWG.Add(1)
 			go func() {
+				defer saverWG.Done()
 				ticker := time.NewTicker(time.Duration(fl.StoreInterval) * time.Second)
 				defer ticker.Stop()
 				for {
@@ -106,10 +121,11 @@ func main() {
 					case <-ctx.Done():
 						return
 					case <-ticker.C:
-						err := persistence.SaveMetrics(ctx, storage, fl.StoragePath)
-						if err != nil {
+						saveCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+						if err := persistence.SaveMetrics(saveCtx, storage, fl.StoragePath); err != nil {
 							logger.Error("save metrics error", zap.Error(err))
 						}
+						cancel()
 					}
 				}
 			}()
@@ -140,7 +156,6 @@ func main() {
 
 	var privKey *rsa.PrivateKey
 	if fl.CryptoKey != "" {
-		var err error
 		privKey, err = crypt.LoadPrivateKey(fl.CryptoKey)
 		if err != nil {
 			log.Fatal(err)
@@ -201,13 +216,27 @@ func main() {
 	}()
 
 	<-ctx.Done()
+	logger.Info("shutting down server")
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	_ = srv.Shutdown(shutdownCtx)
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		logger.Error("server shutdown error", zap.Error(err))
+	}
+
+	saverWG.Wait()
+
+	if finalSave != nil {
+		if err := finalSave(shutdownCtx); err != nil {
+			logger.Error("final save metrics error", zap.Error(err))
+		} else {
+			logger.Info("metrics successfully saved before shutdown")
+		}
+	}
+
 	auditor.Shutdown()
-	logger.Info("Shutdown complete")
+	logger.Info("server shutdown complete")
 }
 
 func setFlagsEnv() (flags, error) {

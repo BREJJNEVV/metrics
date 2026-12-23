@@ -59,6 +59,7 @@ type AgentConfig struct {
 	Client  *http.Client
 	Logger  *zap.Logger
 	jobs    chan []model.Metrics
+	wg      sync.WaitGroup
 	BaseURL string
 	Key     string
 	pubKey  *rsa.PublicKey
@@ -297,4 +298,9 @@ func (ms *MetricsStorage) ResetCounter(name string) {
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
 	ms.counter[name] = 0
+}
+
+func (a *AgentConfig) Shutdown() {
+	close(a.jobs)
+	a.wg.Wait()
 }

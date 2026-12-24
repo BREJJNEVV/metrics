@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/BREJJNEVV/metrics/internal/compress"
 	"github.com/BREJJNEVV/metrics/internal/crypt"
@@ -130,23 +131,24 @@ func New(ctx context.Context, client *http.Client, baseURL string, key string, l
 		pubKey:  pubKey,
 	}
 	for range rateLimit {
+		a.wg.Add(1)
 		go a.worker(ctx)
 	}
 	return a
 }
 
 func (a *AgentConfig) worker(ctx context.Context) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case batch, ok := <-a.jobs:
-			if !ok {
-				return
-			}
-			a.SendBatch(ctx, batch)
-		}
+	defer a.wg.Done()
+	for batch := range a.jobs {
+		sendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		a.SendBatch(sendCtx, batch)
+		cancel()
 	}
+}
+
+func (a *AgentConfig) Shutdown() {
+	close(a.jobs)
+	a.wg.Wait()
 }
 
 func (a *AgentConfig) Submit(batch []model.Metrics) {
@@ -212,7 +214,12 @@ func (a *AgentConfig) SendBatch(ctx context.Context, batch []model.Metrics) {
 	var statusCode int
 
 	err = retry.Do(ctx, isRetriable, func() error {
-		request, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(payload))
+		request, err := http.NewRequestWithContext(
+			ctx,
+			http.MethodPost,
+			url,
+			bytes.NewReader(payload),
+		)
 		if err != nil {
 			return err
 		}
@@ -298,9 +305,4 @@ func (ms *MetricsStorage) ResetCounter(name string) {
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
 	ms.counter[name] = 0
-}
-
-func (a *AgentConfig) Shutdown() {
-	close(a.jobs)
-	a.wg.Wait()
 }

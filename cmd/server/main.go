@@ -3,13 +3,12 @@ package main
 import (
 	"context"
 	"crypto/rsa"
-	"encoding/json"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
-	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -24,6 +23,8 @@ import (
 	"github.com/go-chi/chi"
 	"github.com/go-chi/chi/middleware"
 	"go.uber.org/zap"
+
+	"github.com/BREJJNEVV/metrics/internal/config"
 
 	_ "net/http/pprof"
 
@@ -44,19 +45,10 @@ type flags struct {
 	Key           string
 	AuditFile     string
 	AuditURL      string
-	StoreInterval int64
+	StoreInterval time.Duration
 	Restore       bool
 	CryptoKey     string
 	Config        string
-}
-
-type serverFileConfig struct {
-	Address       string `json:"address"`
-	Restore       *bool  `json:"restore"`
-	StoreInterval string `json:"store_interval"`
-	StoreFile     string `json:"store_file"`
-	DatabaseDSN   string `json:"database_dsn"`
-	CryptoKey     string `json:"crypto_key"`
 }
 
 func main() {
@@ -114,7 +106,7 @@ func main() {
 			saverWG.Add(1)
 			go func() {
 				defer saverWG.Done()
-				ticker := time.NewTicker(time.Duration(fl.StoreInterval) * time.Second)
+				ticker := time.NewTicker(fl.StoreInterval)
 				defer ticker.Stop()
 				for {
 					select {
@@ -164,13 +156,11 @@ func main() {
 
 	r := chi.NewRouter()
 	r.Use(handler.WithLogging(logger))
+
 	if fl.Key != "" {
 		r.Use(handler.HashSign(fl.Key))
 	}
-	if privKey != nil {
-		r.Use(handler.Decrypt(privKey))
-	}
-	r.Use(handler.GzipDecompress)
+
 	r.Use(handler.GzipCompress)
 
 	r.Get("/", service.ListMetrics)
@@ -185,6 +175,13 @@ func main() {
 		if fl.Key != "" {
 			r.Use(handler.HashVerify(fl.Key))
 		}
+
+		if privKey != nil {
+			r.Use(handler.Decrypt(privKey))
+		}
+
+		r.Use(handler.GzipDecompress)
+
 		r.Post("/update/{type:.*}/{name:.*}/{value:.*}", service.Update)
 		r.Post("/update", service.UpdateJSON)
 		r.Post("/update/", service.UpdateJSON)
@@ -228,7 +225,10 @@ func main() {
 	saverWG.Wait()
 
 	if finalSave != nil {
-		if err := finalSave(shutdownCtx); err != nil {
+		saveCtx, saveCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer saveCancel()
+
+		if err := finalSave(saveCtx); err != nil {
 			logger.Error("final save metrics error", zap.Error(err))
 		} else {
 			logger.Info("metrics successfully saved before shutdown")
@@ -243,7 +243,7 @@ func setFlagsEnv() (flags, error) {
 	var fl flags
 
 	flag.StringVar(&fl.Address, "a", "localhost:8080", "endpoint address")
-	flag.Int64Var(&fl.StoreInterval, "i", 300, "store interval")
+	flag.DurationVar(&fl.StoreInterval, "i", 300*time.Second, "store interval")
 	flag.StringVar(&fl.StoragePath, "f", "", "path to file for saving metrics")
 	flag.BoolVar(&fl.Restore, "r", false, "restore previously saved metrics")
 	flag.StringVar(&fl.DatabaseDSN, "d", "", "address db connection")
@@ -272,8 +272,8 @@ func setFlagsEnv() (flags, error) {
 		fl.Address = v
 	}
 	if v := os.Getenv("STORE_INTERVAL"); v != "" && !explicit["i"] {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
-			fl.StoreInterval = n
+		if d, err := time.ParseDuration(v); err == nil {
+			fl.StoreInterval = d
 		}
 	}
 	if v := os.Getenv("FILE_STORAGE_PATH"); v != "" && !explicit["f"] {
@@ -302,33 +302,50 @@ func setFlagsEnv() (flags, error) {
 }
 
 func applyServerFile(fl *flags, path string, explicit map[string]bool) error {
-	data, err := os.ReadFile(path)
+	fc, err := config.LoadServer(path)
 	if err != nil {
 		return err
 	}
-	var fc serverFileConfig
-	if err := json.Unmarshal(data, &fc); err != nil {
-		return err
+
+	if fc.Address != nil && *fc.Address != "" && !explicit["a"] {
+		fl.Address = *fc.Address
 	}
-	if fc.Address != "" && !explicit["a"] {
-		fl.Address = fc.Address
-	}
+
 	if fc.Restore != nil && !explicit["r"] {
 		fl.Restore = *fc.Restore
 	}
-	if fc.StoreInterval != "" && !explicit["i"] {
-		if d, err := time.ParseDuration(fc.StoreInterval); err == nil {
-			fl.StoreInterval = int64(d.Seconds())
+
+	if fc.StoreInterval != nil && *fc.StoreInterval != "" && !explicit["i"] {
+		d, err := time.ParseDuration(*fc.StoreInterval)
+		if err != nil {
+			return fmt.Errorf("invalid store_interval: %w", err)
 		}
+		fl.StoreInterval = d
 	}
-	if fc.StoreFile != "" && !explicit["f"] {
-		fl.StoragePath = fc.StoreFile
+
+	if fc.StoreFile != nil && *fc.StoreFile != "" && !explicit["f"] {
+		fl.StoragePath = *fc.StoreFile
 	}
-	if fc.DatabaseDSN != "" && !explicit["d"] {
-		fl.DatabaseDSN = fc.DatabaseDSN
+
+	if fc.DatabaseDSN != nil && *fc.DatabaseDSN != "" && !explicit["d"] {
+		fl.DatabaseDSN = *fc.DatabaseDSN
 	}
-	if fc.CryptoKey != "" && !explicit["crypto-key"] {
-		fl.CryptoKey = fc.CryptoKey
+
+	if fc.CryptoKey != nil && *fc.CryptoKey != "" && !explicit["crypto-key"] {
+		fl.CryptoKey = *fc.CryptoKey
 	}
+
+	if fc.Key != nil && *fc.Key != "" && !explicit["k"] {
+		fl.Key = *fc.Key
+	}
+
+	if fc.AuditFile != nil && *fc.AuditFile != "" && !explicit["audit-file"] {
+		fl.AuditFile = *fc.AuditFile
+	}
+
+	if fc.AuditURL != nil && *fc.AuditURL != "" && !explicit["audit-url"] {
+		fl.AuditURL = *fc.AuditURL
+	}
+
 	return nil
 }

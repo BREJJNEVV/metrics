@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/rsa"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/BREJJNEVV/metrics/internal/agent"
 	"github.com/BREJJNEVV/metrics/internal/buildinfo"
+	"github.com/BREJJNEVV/metrics/internal/config"
 	"github.com/BREJJNEVV/metrics/internal/crypt"
 	"go.uber.org/zap"
 )
@@ -30,18 +30,11 @@ var (
 type flags struct {
 	Address        string
 	Key            string
-	ReportInterval int
-	PollInterval   int
+	ReportInterval time.Duration
+	PollInterval   time.Duration
 	RateLimit      int
 	CryptoKey      string
 	Config         string
-}
-
-type agentFileConfig struct {
-	Address        string `json:"address"`
-	ReportInterval string `json:"report_interval"`
-	PollInterval   string `json:"poll_interval"`
-	CryptoKey      string `json:"crypto_key"`
 }
 
 func main() {
@@ -79,7 +72,7 @@ func main() {
 	producers.Add(1)
 	go func() {
 		defer producers.Done()
-		ticker := time.NewTicker(time.Duration(fl.ReportInterval) * time.Second)
+		ticker := time.NewTicker(fl.ReportInterval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -96,7 +89,7 @@ func main() {
 	producers.Add(1)
 	go func() {
 		defer producers.Done()
-		ticker := time.NewTicker(time.Duration(fl.PollInterval) * time.Second)
+		ticker := time.NewTicker(fl.PollInterval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -111,7 +104,7 @@ func main() {
 	producers.Add(1)
 	go func() {
 		defer producers.Done()
-		ticker := time.NewTicker(time.Duration(fl.PollInterval) * time.Second)
+		ticker := time.NewTicker(fl.PollInterval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -146,8 +139,8 @@ func setFlags() (flags, error) {
 	var fl flags
 
 	flag.StringVar(&fl.Address, "a", "localhost:8080", "endpoint address")
-	flag.IntVar(&fl.ReportInterval, "r", 10, "report interval")
-	flag.IntVar(&fl.PollInterval, "p", 2, "poll interval")
+	flag.DurationVar(&fl.ReportInterval, "r", 10*time.Second, "report interval")
+	flag.DurationVar(&fl.PollInterval, "p", 2*time.Second, "poll interval")
 	flag.StringVar(&fl.Key, "k", "", "secret key")
 	flag.IntVar(&fl.RateLimit, "l", 1, "rate limit")
 	flag.StringVar(&fl.CryptoKey, "crypto-key", "", "path to public key")
@@ -172,13 +165,13 @@ func setFlags() (flags, error) {
 		fl.Address = v
 	}
 	if v := os.Getenv("REPORT_INTERVAL"); v != "" && !explicit["r"] {
-		if n, err := strconv.Atoi(v); err == nil {
-			fl.ReportInterval = n
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			fl.ReportInterval = d
 		}
 	}
 	if v := os.Getenv("POLL_INTERVAL"); v != "" && !explicit["p"] {
-		if n, err := strconv.Atoi(v); err == nil {
-			fl.PollInterval = n
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			fl.PollInterval = d
 		}
 	}
 	if v := os.Getenv("KEY"); v != "" && !explicit["k"] {
@@ -193,33 +186,60 @@ func setFlags() (flags, error) {
 		fl.CryptoKey = v
 	}
 
+	if fl.ReportInterval <= 0 {
+		return flags{}, fmt.Errorf("report interval must be positive")
+	}
+
+	if fl.PollInterval <= 0 {
+		return flags{}, fmt.Errorf("poll interval must be positive")
+	}
+
+	if fl.RateLimit <= 0 {
+		return flags{}, fmt.Errorf("rate limit must be positive")
+	}
+
 	return fl, nil
 }
 
 func applyAgentFile(fl *flags, path string, explicit map[string]bool) error {
-	data, err := os.ReadFile(path)
+	fc, err := config.LoadAgent(path)
 	if err != nil {
 		return err
 	}
-	var fc agentFileConfig
-	if err := json.Unmarshal(data, &fc); err != nil {
-		return err
+
+	if fc.Address != nil && *fc.Address != "" && !explicit["a"] {
+		fl.Address = *fc.Address
 	}
-	if fc.Address != "" && !explicit["a"] {
-		fl.Address = fc.Address
+
+	if fc.ReportInterval != nil && *fc.ReportInterval != "" && !explicit["r"] {
+		d, err := time.ParseDuration(*fc.ReportInterval)
+		if err != nil {
+			return fmt.Errorf("invalid report_interval: %w", err)
+		}
+		fl.ReportInterval = d
 	}
-	if fc.ReportInterval != "" && !explicit["r"] {
-		if d, err := time.ParseDuration(fc.ReportInterval); err == nil {
-			fl.ReportInterval = int(d.Seconds())
+
+	if fc.PollInterval != nil && *fc.PollInterval != "" && !explicit["p"] {
+		d, err := time.ParseDuration(*fc.PollInterval)
+		if err != nil {
+			return fmt.Errorf("invalid poll_interval: %w", err)
+		}
+		fl.PollInterval = d
+	}
+
+	if fc.CryptoKey != nil && *fc.CryptoKey != "" && !explicit["crypto-key"] {
+		fl.CryptoKey = *fc.CryptoKey
+	}
+
+	if fc.Key != nil && *fc.Key != "" && !explicit["k"] {
+		fl.Key = *fc.Key
+	}
+
+	if fc.RateLimit != nil && !explicit["l"] {
+		if *fc.RateLimit > 0 {
+			fl.RateLimit = *fc.RateLimit
 		}
 	}
-	if fc.PollInterval != "" && !explicit["p"] {
-		if d, err := time.ParseDuration(fc.PollInterval); err == nil {
-			fl.PollInterval = int(d.Seconds())
-		}
-	}
-	if fc.CryptoKey != "" && !explicit["crypto-key"] {
-		fl.CryptoKey = fc.CryptoKey
-	}
+
 	return nil
 }

@@ -1,0 +1,12 @@
+{
+    "address": "localhost:8080",
+    "restore": false,
+    "store_interval": "1s",
+    "store_file": "metrics-db.json",
+    "database_dsn": "",
+    "crypto_key": "",
+    "key": "secret",
+    "audit_file": "",
+    "audit_url": ""
+}
+

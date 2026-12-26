@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,10 +13,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/BREJJNEVV/metrics/internal/crypt"
 	"github.com/BREJJNEVV/metrics/internal/model"
 	"go.uber.org/zap"
 )
@@ -93,9 +97,14 @@ func ptr(v float64) *float64 { return &v }
 func ptrInt(v int64) *int64  { return &v }
 
 func TestSendBatch(t *testing.T) {
-
 	client := &http.Client{}
 	var requests []requestLog
+
+	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubKey := &privKey.PublicKey
 
 	server := httptest.NewServer(http.HandlerFunc(
 		func(w http.ResponseWriter, r *http.Request) {
@@ -103,7 +112,23 @@ func TestSendBatch(t *testing.T) {
 			if key != "" && r.Header.Get("HashSHA256") == "" {
 				t.Error("missing HashSHA256 header")
 			}
-			body, _ := io.ReadAll(r.Body)
+
+			rawBody, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("failed to read body: %v", err)
+				return
+			}
+
+			body := rawBody
+
+			if r.Header.Get("X-Encrypted") == "rsa-oaep+aes-gcm" {
+				body, err = crypt.Decrypt(body, privKey)
+				if err != nil {
+					t.Errorf("failed to decrypt: %v", err)
+					return
+				}
+			}
+
 			if strings.Contains(r.Header.Get("Content-Encoding"), "gzip") {
 				gz, err := gzip.NewReader(bytes.NewReader(body))
 				if err != nil {
@@ -127,11 +152,13 @@ func TestSendBatch(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		},
 	))
-
 	defer server.Close()
+
 	logger, _ := zap.NewDevelopment()
 	ctx := context.Background()
-	cfg := New(ctx, client, server.URL, "", logger, 1)
+	cfg := New(ctx, client, server.URL, "", logger, 1, pubKey)
+	defer cfg.Shutdown()
+
 	batch := []model.Metrics{
 		{ID: "Alloc", MType: model.Gauge, Value: ptr(123.45)},
 		{ID: "PollCount", MType: model.Counter, Delta: ptrInt(10)},
@@ -149,16 +176,16 @@ func TestSendBatch(t *testing.T) {
 		if req.Path != "/updates" {
 			t.Errorf("expected path /updates, got %s", req.Path)
 		}
-		if req.ContentType != "application/json" {
-			t.Errorf("expected Content-Type application/json, got %s", req.ContentType)
+		if req.ContentType != "application/octet-stream" {
+			t.Errorf("expected Content-Type application/octet-stream, got %s", req.ContentType)
 		}
 
-		var mericsSlice []model.Metrics
-		if err := json.Unmarshal(req.Body, &mericsSlice); err != nil {
+		var metricsSlice []model.Metrics
+		if err := json.Unmarshal(req.Body, &metricsSlice); err != nil {
 			t.Errorf("failed to unmarshal request body: %v", err)
 			continue
 		}
-		for _, metric := range mericsSlice {
+		for _, metric := range metricsSlice {
 			switch metric.MType {
 			case model.Gauge:
 				if metric.ID != "Alloc" {
@@ -178,10 +205,66 @@ func TestSendBatch(t *testing.T) {
 				t.Errorf("unexpected metric type: %s", metric.MType)
 			}
 		}
-
 	}
-}
 
+	t.Run("SubmitShutdownWaitsForInflight", func(t *testing.T) {
+		var startOnce sync.Once
+		requestStarted := make(chan struct{})
+		responseAllowed := make(chan struct{})
+
+		var closeResponseOnce sync.Once
+		closeResponse := func() {
+			closeResponseOnce.Do(func() { close(responseAllowed) })
+		}
+		defer closeResponse()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			startOnce.Do(func() { close(requestStarted) })
+			<-responseAllowed
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		sigCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		cfg := New(sigCtx, srv.Client(), srv.URL, "", zap.NewNop(), 1, nil)
+
+		batch := []model.Metrics{
+			{ID: "Alloc", MType: model.Gauge, Value: ptr(123.45)},
+		}
+		cfg.Submit(batch)
+
+		select {
+		case <-requestStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("request did not start")
+		}
+
+		cancel()
+
+		shutdownDone := make(chan struct{})
+		go func() {
+			cfg.Shutdown()
+			close(shutdownDone)
+		}()
+
+		select {
+		case <-shutdownDone:
+			t.Fatal("Shutdown returned before server response")
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		closeResponse()
+
+		select {
+		case <-shutdownDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Shutdown did not return after server response")
+		}
+	})
+}
 func TestCollectBatch(t *testing.T) {
 	mr := CreateMockReader(
 		map[string]float64{"Alloc": 100, "Sys": 200},
@@ -240,7 +323,12 @@ func TestIsRetriable(t *testing.T) {
 }
 
 func TestSubmit(t *testing.T) {
-	cfg := New(context.Background(), &http.Client{}, "http://localhost", "", zap.NewNop(), 1)
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubKey := &priv.PublicKey
+	cfg := New(context.Background(), &http.Client{}, "http://localhost", "", zap.NewNop(), 1, pubKey)
 
 	batch := []model.Metrics{
 		{ID: "A", MType: model.Gauge},

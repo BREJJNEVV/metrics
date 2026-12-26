@@ -2,22 +2,25 @@ package main
 
 import (
 	"context"
+	"crypto/rsa"
+	"errors"
 	"flag"
-	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/BREJJNEVV/metrics/internal/audit"
 	"github.com/BREJJNEVV/metrics/internal/buildinfo"
+	"github.com/BREJJNEVV/metrics/internal/config"
+	"github.com/BREJJNEVV/metrics/internal/crypt"
 	"github.com/BREJJNEVV/metrics/internal/handler"
 	"github.com/BREJJNEVV/metrics/internal/persistence"
 	"github.com/BREJJNEVV/metrics/internal/repository/memory"
 	"github.com/BREJJNEVV/metrics/internal/repository/postgres"
-	"github.com/caarlos0/env/v11"
 	"github.com/go-chi/chi"
 	"github.com/go-chi/chi/middleware"
 	"go.uber.org/zap"
@@ -34,22 +37,13 @@ var (
 	buildCommit  = "N/A"
 )
 
-type flags struct {
-	Address       string `env:"ADDRESS"`
-	StoragePath   string `env:"FILE_STORAGE_PATH"`
-	DatabaseDSN   string `env:"DATABASE_DSN"`
-	Key           string `env:"KEY"`
-	AuditFile     string `env:"AUDIT_FILE"`
-	AuditURL      string `env:"AUDIT_URL"`
-	StoreInterval int64  `env:"STORE_INTERVAL"`
-	Restore       bool   `env:"RESTORE"`
-}
-
 func main() {
 	var repo handler.Repository
 	var pinger handler.Pinger
 	var db *pgxpool.Pool
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+
+	ctx, stop := signal.NotifyContext(context.Background(),
+		syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT)
 	defer stop()
 
 	logger, err := zap.NewDevelopment()
@@ -58,10 +52,17 @@ func main() {
 	}
 	defer logger.Sync()
 
-	fl, err := setFlagsEnv()
+	fl, err := config.SetServerFlags(os.Args[1:])
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
 		logger.Fatal("fatal error", zap.Error(err))
 	}
+
+	var saverWG sync.WaitGroup
+	var finalSave func(context.Context) error
+
 	if fl.DatabaseDSN != "" {
 		db, err = pgxpool.New(ctx, fl.DatabaseDSN)
 		if err != nil {
@@ -81,22 +82,31 @@ func main() {
 		if err != nil {
 			logger.Fatal("fatal error", zap.Error(err))
 		}
+
+		finalSave = func(saveCtx context.Context) error {
+			return persistence.SaveMetrics(saveCtx, storage, fl.StoragePath)
+		}
+
 		if fl.StoreInterval > 0 {
 			prstsNew := storage
 			repo = prstsNew
 			pinger = prstsNew
+
+			saverWG.Add(1)
 			go func() {
-				ticker := time.NewTicker(time.Duration(fl.StoreInterval) * time.Second)
+				defer saverWG.Done()
+				ticker := time.NewTicker(fl.StoreInterval)
 				defer ticker.Stop()
 				for {
 					select {
 					case <-ctx.Done():
 						return
 					case <-ticker.C:
-						err := persistence.SaveMetrics(ctx, storage, fl.StoragePath)
-						if err != nil {
+						saveCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+						if err := persistence.SaveMetrics(saveCtx, storage, fl.StoragePath); err != nil {
 							logger.Error("save metrics error", zap.Error(err))
 						}
+						cancel()
 					}
 				}
 			}()
@@ -125,13 +135,22 @@ func main() {
 	service := handler.NewMetricService(repo, logger, auditor)
 	healthHandler := handler.NewHealthHandler(pinger, logger)
 
+	var privKey *rsa.PrivateKey
+	if fl.CryptoKey != "" {
+		privKey, err = crypt.LoadPrivateKey(fl.CryptoKey)
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
+
 	r := chi.NewRouter()
 	r.Use(handler.WithLogging(logger))
-	r.Use(handler.GzipDecompress)
-	r.Use(handler.GzipCompress)
+
 	if fl.Key != "" {
 		r.Use(handler.HashSign(fl.Key))
 	}
+
+	r.Use(handler.GzipCompress)
 
 	r.Get("/", service.ListMetrics)
 	r.Get("/ping", healthHandler.Ping)
@@ -145,6 +164,13 @@ func main() {
 		if fl.Key != "" {
 			r.Use(handler.HashVerify(fl.Key))
 		}
+
+		if privKey != nil {
+			r.Use(handler.Decrypt(privKey))
+		}
+
+		r.Use(handler.GzipDecompress)
+
 		r.Post("/update/{type:.*}/{name:.*}/{value:.*}", service.Update)
 		r.Post("/update", service.UpdateJSON)
 		r.Post("/update/", service.UpdateJSON)
@@ -176,31 +202,28 @@ func main() {
 	}()
 
 	<-ctx.Done()
+	logger.Info("shutting down server")
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	_ = srv.Shutdown(shutdownCtx)
-	auditor.Shutdown()
-	logger.Info("Shutdown complete")
-}
-
-func setFlagsEnv() (flags, error) {
-	var fl flags
-
-	flag.StringVar(&fl.Address, "a", "localhost:8080", "endpoint address")
-	flag.Int64Var(&fl.StoreInterval, "i", 300, "store interval")
-	flag.StringVar(&fl.StoragePath, "f", "", "path to file for saving metrics")
-	flag.BoolVar(&fl.Restore, "r", false, "restore previously saved metrics")
-	flag.StringVar(&fl.DatabaseDSN, "d", "", "address db connection")
-	flag.StringVar(&fl.Key, "k", "", "secret key")
-	flag.StringVar(&fl.AuditFile, "audit-file", "", "path to audit log file")
-	flag.StringVar(&fl.AuditURL, "audit-url", "", "URL to send audit logs")
-
-	flag.Parse()
-
-	if err := env.Parse(&fl); err != nil {
-		return flags{}, fmt.Errorf("failed to parse environment variables: %w", err)
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		logger.Error("server shutdown error", zap.Error(err))
 	}
-	return fl, nil
+
+	saverWG.Wait()
+
+	if finalSave != nil {
+		saveCtx, saveCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer saveCancel()
+
+		if err := finalSave(saveCtx); err != nil {
+			logger.Error("final save metrics error", zap.Error(err))
+		} else {
+			logger.Info("metrics successfully saved before shutdown")
+		}
+	}
+
+	auditor.Shutdown()
+	logger.Info("server shutdown complete")
 }

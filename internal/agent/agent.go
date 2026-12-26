@@ -4,6 +4,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,8 +16,10 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/BREJJNEVV/metrics/internal/compress"
+	"github.com/BREJJNEVV/metrics/internal/crypt"
 	"github.com/BREJJNEVV/metrics/internal/model"
 	"github.com/BREJJNEVV/metrics/internal/retry"
 	"github.com/BREJJNEVV/metrics/internal/sign"
@@ -57,8 +60,10 @@ type AgentConfig struct {
 	Client  *http.Client
 	Logger  *zap.Logger
 	jobs    chan []model.Metrics
+	wg      sync.WaitGroup
 	BaseURL string
 	Key     string
+	pubKey  *rsa.PublicKey
 }
 
 func Collect(mw MetricsWriter) {
@@ -116,32 +121,34 @@ func CollectSystemMetrics(mw MetricsWriter) error {
 	return nil
 }
 
-func New(ctx context.Context, client *http.Client, baseURL string, key string, logger *zap.Logger, rateLimit int) *AgentConfig {
+func New(ctx context.Context, client *http.Client, baseURL string, key string, logger *zap.Logger, rateLimit int, pubKey *rsa.PublicKey) *AgentConfig {
 	a := &AgentConfig{
 		Client:  client,
 		BaseURL: baseURL,
 		Key:     key,
 		Logger:  logger,
 		jobs:    make(chan []model.Metrics, rateLimit),
+		pubKey:  pubKey,
 	}
 	for range rateLimit {
+		a.wg.Add(1)
 		go a.worker(ctx)
 	}
 	return a
 }
 
 func (a *AgentConfig) worker(ctx context.Context) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case batch, ok := <-a.jobs:
-			if !ok {
-				return
-			}
-			a.SendBatch(ctx, batch)
-		}
+	defer a.wg.Done()
+	for batch := range a.jobs {
+		sendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		a.SendBatch(sendCtx, batch)
+		cancel()
 	}
+}
+
+func (a *AgentConfig) Shutdown() {
+	close(a.jobs)
+	a.wg.Wait()
 }
 
 func (a *AgentConfig) Submit(batch []model.Metrics) {
@@ -176,46 +183,66 @@ func (a *AgentConfig) SendBatch(ctx context.Context, batch []model.Metrics) {
 		a.Logger.Info("No sending empty batch")
 		return
 	}
+
 	data, err := json.Marshal(batch)
 	if err != nil {
-		a.Logger.Error("error sending", zap.Error(err))
+		a.Logger.Error("error marshaling", zap.Error(err))
 		return
 	}
-	compressedData, err := compress.Compress(data)
+
+	payload, err := compress.Compress(data)
 	if err != nil {
-		a.Logger.Error("error sending", zap.Error(err))
+		a.Logger.Error("error compressing", zap.Error(err))
 		return
+	}
+
+	encrypted := a.pubKey != nil
+	if encrypted {
+		payload, err = crypt.Encrypt(payload, a.pubKey)
+		if err != nil {
+			a.Logger.Error("error encrypting", zap.Error(err))
+			return
+		}
+	}
+
+	var hash string
+	if a.Key != "" {
+		hash = sign.Sign(payload, a.Key)
 	}
 
 	url := fmt.Sprintf("%s/updates", a.BaseURL)
 	var statusCode int
 
 	err = retry.Do(ctx, isRetriable, func() error {
-		request, reqErr := http.NewRequest(http.MethodPost, url, bytes.NewReader(compressedData))
-		if reqErr != nil {
-			return reqErr
-		}
-		if a.Key != "" {
-			hash := sign.Sign(data, a.Key)
-			request.Header.Set("HashSHA256", hash)
+		request, err := http.NewRequestWithContext(
+			ctx,
+			http.MethodPost,
+			url,
+			bytes.NewReader(payload),
+		)
+		if err != nil {
+			return err
 		}
 
-		request.Header.Set("Content-Type", "application/json")
+		if encrypted {
+			request.Header.Set("X-Encrypted", "rsa-oaep+aes-gcm")
+			request.Header.Set("Content-Type", "application/octet-stream")
+		} else {
+			request.Header.Set("Content-Type", "application/json")
+		}
+		if hash != "" {
+			request.Header.Set("HashSHA256", hash)
+		}
 		request.Header.Set("Content-Encoding", "gzip")
 
 		resp, doErr := a.Client.Do(request)
 		if doErr != nil {
-			if resp != nil {
-				_ = resp.Body.Close()
-			}
 			return doErr
 		}
-
+		defer resp.Body.Close()
 		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
 		statusCode = resp.StatusCode
 		return nil
-
 	})
 
 	if err != nil {

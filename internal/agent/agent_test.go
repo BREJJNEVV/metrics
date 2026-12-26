@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -156,6 +157,8 @@ func TestSendBatch(t *testing.T) {
 	logger, _ := zap.NewDevelopment()
 	ctx := context.Background()
 	cfg := New(ctx, client, server.URL, "", logger, 1, pubKey)
+	defer cfg.Shutdown()
+
 	batch := []model.Metrics{
 		{ID: "Alloc", MType: model.Gauge, Value: ptr(123.45)},
 		{ID: "PollCount", MType: model.Counter, Delta: ptrInt(10)},
@@ -203,6 +206,64 @@ func TestSendBatch(t *testing.T) {
 			}
 		}
 	}
+
+	t.Run("SubmitShutdownWaitsForInflight", func(t *testing.T) {
+		var startOnce sync.Once
+		requestStarted := make(chan struct{})
+		responseAllowed := make(chan struct{})
+
+		var closeResponseOnce sync.Once
+		closeResponse := func() {
+			closeResponseOnce.Do(func() { close(responseAllowed) })
+		}
+		defer closeResponse()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			startOnce.Do(func() { close(requestStarted) })
+			<-responseAllowed
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		sigCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		cfg := New(sigCtx, srv.Client(), srv.URL, "", zap.NewNop(), 1, nil)
+
+		batch := []model.Metrics{
+			{ID: "Alloc", MType: model.Gauge, Value: ptr(123.45)},
+		}
+		cfg.Submit(batch)
+
+		select {
+		case <-requestStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("request did not start")
+		}
+
+		cancel()
+
+		shutdownDone := make(chan struct{})
+		go func() {
+			cfg.Shutdown()
+			close(shutdownDone)
+		}()
+
+		select {
+		case <-shutdownDone:
+			t.Fatal("Shutdown returned before server response")
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		closeResponse()
+
+		select {
+		case <-shutdownDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Shutdown did not return after server response")
+		}
+	})
 }
 func TestCollectBatch(t *testing.T) {
 	mr := CreateMockReader(
